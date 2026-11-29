@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#112e31">
+  <title>호흡 파형 모니터</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell bar-content">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>Wi-Fi CSI</span><span class="brand-divider"></span><span class="brand-caption">종합설계</span></div>
+      <span class="local"><span class="dot"></span> 로컬 모니터</span>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="intro">
+      <h1>호흡 파형 모니터</h1>
+      <p>수신기 CSI를 1분마다 처리해 기록하고, 종료하면 호흡 파형을 완성해 측정 폴더에 저장합니다.</p>
+    </div>
+    <div class="layout">
+      <aside class="controls" aria-label="측정 설정">
+        <section class="card settings">
+          <div class="section-top">
+            <h2>수신</h2>
+            <div id="connection" class="status" role="status" data-tone="neutral"><span class="dot"></span><span>대기</span></div>
+          </div>
+          <div class="elapsed"><span id="rssi">—</span><span class="elapsed-label">RSSI (dBm, 실시간)</span></div>
+          <div class="connection-meta folder"><div><span>고정 스케일 shift (1 클수록 값 2배)</span><strong id="shift">—</strong></div><div><span>마지막 재조정 (잘림·너무 작음일 때 수신기가 바꿈)</span><strong id="shift-change">없음</strong></div></div>
+          <p class="help">맥 와이파이를 csi-recv 에 직접 연결하면 수신이 시작됩니다.</p>
+          <p class="notice" id="error" role="status" hidden></p>
+        </section>
+        <section class="card settings">
+          <div class="section-top">
+            <h2>측정</h2>
+            <div id="phase" class="status" role="status" data-tone="neutral"><span class="dot"></span><span>대기</span></div>
+          </div>
+          <div class="elapsed"><span id="elapsed">00:00</span><span class="elapsed-label">측정 시간</span></div>
+          <div class="progress-meta"><span id="progress-label">첫 파형까지</span><span id="progress-count">0 / 60초</span></div>
+          <progress id="progress" max="60" value="0" aria-label="다음 1분 묶음까지"></progress>
+          <div class="control-buttons">
+            <button class="button button-primary" id="start" type="button" disabled><span aria-hidden="true" class="play"></span>측정 시작</button>
+            <button class="button button-outline" id="stop" type="button" disabled><span aria-hidden="true" class="stop"></span>종료</button>
+          </div>
+          <div class="connection-meta folder"><div><span>측정 폴더</span><strong id="run">—</strong></div></div>
+        </section>
+        <section class="card settings">
+          <div class="section-top"><h2>기록 조회</h2></div>
+          <label class="field"><span>측정 폴더</span><select id="records"></select></label>
+          <p class="help">고른 측정 폴더의 그림(waveform.png, motion.png)을 보여줍니다. 측정을 종료하면 새 폴더로 바뀝니다.</p>
+        </section>
+        <section class="card settings">
+          <div class="section-top">
+            <h2>라벨</h2>
+            <div id="label" class="status" role="status" data-tone="neutral"><span class="dot"></span><span>none</span></div>
+          </div>
+          <p class="help">측정 중에 ← 누르고 있기 = in(들숨), → 누르고 있기 = ex(날숨), 안 누르면 none</p>
+        </section>
+      </aside>
+      <section class="card results" aria-labelledby="wave-title">
+        <div class="result-top">
+          <div><h2 id="wave-title">측정 결과</h2><p><span id="result-name">—</span> <span aria-hidden="true">·</span> 종료하면 측정 폴더에 저장되는 그림</p></div>
+        </div>
+        <div class="figures">
+          <figure><figcaption>호흡 파형 (waveform.png)</figcaption><img id="fig-waveform" alt="CSI 복원 호흡 파형과 키 라벨 기준 파형" hidden><p class="fig-empty" id="empty-waveform">그림 없음</p></figure>
+          <figure><figcaption>움직임 (motion.png)</figcaption><img id="fig-motion" alt="0.5초마다 흔들린 크기와 움직임 구간" hidden><p class="fig-empty" id="empty-motion">그림 없음</p></figure>
+        </div>
+        <dl class="metrics">
+          <div><dt>수집한 CSI 샘플</dt><dd id="samples">—</dd></div>
+          <div><dt>처리한 1분 묶음</dt><dd id="blocks">—</dd></div>
+          <div><dt>RSSI</dt><dd id="rssi-small">—</dd></div>
+        </dl>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

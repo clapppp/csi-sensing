@@ -21,23 +21,25 @@
 #define PC_PORT     5005           // PC가 받을 UDP 포트
 #define BATCH       5              // CSI 몇 건을 UDP 한 번에 묶을지 (5 x 272B = 1360B, 한 패킷 최대 1472B 안)
 // CSI 스케일 설정
-// CSI_MANU_SCALE 0: 자동 스케일 (패킷마다 스케일이 바뀌어서 진폭이 같이 흔들림)
+// CSI_MANU_SCALE 0: 자동 스케일 (앞 51개·뒤 56개 서브캐리어에 패킷마다 다른 배율이 걸려 PC 정규화로 안 지워짐. 2026-11-29 확인)
 // CSI_MANU_SCALE 1: shift 값으로 스케일 고정 (0~15, 1 클수록 값이 2배. 너무 크면 ±127에서 잘림)
 #define CSI_MANU_SCALE 1
 #define CSI_SHIFT      2         // 보정 시작값
-// 시작 후 CALIB_S초 동안은 CSI를 출력하지 않고 shift만 맞춘 뒤 고정 (측정 중에는 안 바꿈)
+// 시작 후 CALIB_S초 동안은 CSI를 출력하지 않고 shift만 맞춤
 // 1초마다 CSI 숫자 크기의 상위 1%를 보고: 잘림이 있거나 CALIB_HI 초과면 shift -1, CALIB_LO 미만이면 +1
+// 보정 뒤에도 1초마다 감시: 잘림이 있으면 -1, WATCH_LO 미만이면 +1. 그 사이면 그대로 (오락가락하지 않게 보정보다 넓게)
 #define CALIB_S        5
 #define CALIB_LO       50
 #define CALIB_HI       100
+#define WATCH_LO       40
 // sender 로그에 찍힌 MAC으로 바꿔 넣기
-static const uint8_t SENDER_MAC[6] = {0x20, 0x9b, 0xa9, 0x92, 0xf4, 0x3c};
+static const uint8_t SENDER_MAC[6] = {0x38, 0x3e, 0x51, 0xd3, 0xf6, 0x14};
 static const char *TAG = "recv";
 
 /* 콜백에서 전송 태스크로 넘길 데이터 한 건 */
 typedef struct {
     uint32_t seq;                // CSI 받은 순간의 last_seq (큐에서 밀려도 이 CSI와 짝이 안 어긋나게 여기서 담음)
-    uint32_t lost;               // CSI 받은 순간의 누적 손실 수
+    uint8_t  shift;              // CSI 받은 순간의 고정 스케일 shift (재조정 전후 패킷이 섞여도 맞게 여기서 담음)
     uint32_t ts;                 // 수신 시각 (부팅 후 마이크로초)
     int8_t   rssi;               // 수신 신호 세기 (dBm)
     uint8_t  fwi;                // first_word_invalid: 1이면 CSI 첫 4바이트가 하드웨어 한계로 무효
@@ -48,7 +50,7 @@ typedef struct {
 /* UDP로 보내는 CSI 한 건 (272바이트, 리틀엔디안). 예전 시리얼 한 줄과 같은 항목 */
 typedef struct __attribute__((packed)) {
     uint32_t seq;                // 마지막으로 받은 ESP-NOW seq
-    uint32_t lost;               // 누적 손실 수
+    uint32_t shift;              // 고정 스케일 shift (예전 lost 자리. 1 클수록 값이 2배)
     uint32_t ts;                 // 수신 시각 (부팅 후 마이크로초)
     int8_t   rssi;
     uint8_t  fwi;
@@ -73,6 +75,17 @@ static void ap_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
+/* 받을때 csi 설정. sender와 같게 맞춰야 함 + 연산 방법들. 보정·감시 중에 shift만 바꿔 다시 적용 */
+static wifi_csi_config_t csi_cfg = {
+    .lltf_en           = true,   // L-LTF로 CSI 계산 (64 서브캐리어)
+    .htltf_en          = true,   // HT-LTF로도 계산 (11n 패킷일 때)
+    .stbc_htltf2_en    = false,  // STBC 안 씀
+    .ltf_merge_en      = false,  // L-LTF와 HT-LTF를 평균 내지 않고 따로 받음
+    .channel_filter_en = false,  // 인접 서브캐리어 평활화 끔 → 원본값
+    .manu_scale        = CSI_MANU_SCALE,  // 1이면 스케일 고정, 0이면 자동
+    .shift             = CSI_SHIFT,       // 고정일 때 쓸 스케일 (manu_scale 0이면 무시됨)
+};
+
 /* ===== CSI 콜백: WiFi 드라이버 태스크에서 호출됨 → 짧게 끝내야 함 ===== */
 static void csi_cb(void *ctx, wifi_csi_info_t *info)
 {
@@ -81,7 +94,7 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
 
     csi_pkt_t p;
     p.seq  = last_seq;
-    p.lost = lost;
+    p.shift = csi_cfg.shift;
     p.ts   = info->rx_ctrl.timestamp;
     p.rssi = info->rx_ctrl.rssi;
     p.fwi  = info->first_word_invalid;
@@ -101,19 +114,9 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     got_first = true;
 }
 
-/* 받을때 csi 설정. sender와 같게 맞춰야 함 + 연산 방법들. 보정 중에 shift만 바꿔 다시 적용 */
-static wifi_csi_config_t csi_cfg = {
-    .lltf_en           = true,   // L-LTF로 CSI 계산 (64 서브캐리어)
-    .htltf_en          = true,   // HT-LTF로도 계산 (11n 패킷일 때)
-    .stbc_htltf2_en    = false,  // STBC 안 씀
-    .ltf_merge_en      = false,  // L-LTF와 HT-LTF를 평균 내지 않고 따로 받음
-    .channel_filter_en = false,  // 인접 서브캐리어 평활화 끔 → 원본값
-    .manu_scale        = CSI_MANU_SCALE,  // 1이면 스케일 고정, 0이면 자동
-    .shift             = CSI_SHIFT,       // 고정일 때 쓸 스케일 (manu_scale 0이면 무시됨)
-};
-
-/* 1초 동안 모은 |CSI 숫자| 분포로 shift를 한 단계 조정. 상위 1% 값을 돌려줌 */
-static int calib_step(uint32_t hist[129], uint32_t n)
+/* 1초 동안 모은 |CSI 숫자| 분포로 shift를 한 단계 조정. 상위 1% 값을 돌려줌
+   watching: 보정이 끝난 뒤 감시 중이면 true (잘림, WATCH_LO 미만일 때만 바꿈) */
+static int calib_step(uint32_t hist[129], uint32_t n, bool watching)
 {
     uint32_t acc = 0;
     int p99 = 0;
@@ -123,9 +126,10 @@ static int calib_step(uint32_t hist[129], uint32_t n)
     }
     bool clipped = hist[127] + hist[128] > n / 1000;      // 0.1% 넘게 ±127에 걸리면 잘림으로 봄
     int s = csi_cfg.shift;
-    if ((clipped || p99 > CALIB_HI) && s > 0) s--;
-    else if (p99 < CALIB_LO && s < 15) s++;
+    if ((clipped || (!watching && p99 > CALIB_HI)) && s > 0) s--;
+    else if (p99 < (watching ? WATCH_LO : CALIB_LO) && s < 15) s++;
     if (s != csi_cfg.shift) {
+        if (watching) ESP_LOGW(TAG, "rescale: shift %d -> %d (last 1s top1%% |csi| %d, clipped %d)", csi_cfg.shift, s, p99, clipped);
         csi_cfg.shift = s;
         ESP_ERROR_CHECK(esp_wifi_set_csi(false));         // 끄고 설정 바꾼 뒤 다시 켬
         ESP_ERROR_CHECK(esp_wifi_set_csi_config(&csi_cfg));
@@ -134,7 +138,7 @@ static int calib_step(uint32_t hist[129], uint32_t n)
     return p99;
 }
 
-/* ===== 전송 태스크: 큐에서 꺼내 BATCH건씩 PC로 UDP 전송 (처음 CALIB_S초는 shift 보정만) ===== */
+/* ===== 전송 태스크: 큐에서 꺼내 BATCH건씩 PC로 UDP 전송 (처음 CALIB_S초는 shift 보정만, 그 뒤엔 전송하며 감시) ===== */
 static void print_task(void *arg)
 {
     csi_pkt_t p;
@@ -149,24 +153,25 @@ static void print_task(void *arg)
     struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(PC_PORT) };
     while (1) {
         if (!xQueueReceive(csi_q, &p, portMAX_DELAY)) continue;   // csi_cb가 큐에 넣을 떄까지 기다림
-        if (calibrating) {
+        if (CSI_MANU_SCALE) {                             // 자동 스케일이면 보정·감시 안 함
             for (int i = 4; i < p.len; i++) hist[abs(p.buf[i])]++;  // 첫 4바이트(무효일 수 있음)는 뺌
             n += p.len > 4 ? p.len - 4 : 0;
             int64_t now = esp_timer_get_time();
-            if (now < next) continue;
-            if (n) p99 = calib_step(hist, n);
-            memset(hist, 0, sizeof(hist));
-            n = 0;
-            next += 1000000;
-            if (now - t0 >= CALIB_S * 1000000LL) {
-                calibrating = false;
-                ESP_LOGI(TAG, "calib done: shift %d (last 1s top1%% |csi| %d)", csi_cfg.shift, p99);
+            if (now >= next) {                            // 1초마다: 보정 중엔 맞추고, 그 뒤엔 잘림·너무 작음만 고침
+                if (n) p99 = calib_step(hist, n, !calibrating);
+                memset(hist, 0, sizeof(hist));
+                n = 0;
+                next += 1000000;
+                if (calibrating && now - t0 >= CALIB_S * 1000000LL) {
+                    calibrating = false;
+                    ESP_LOGI(TAG, "calib done: shift %d (last 1s top1%% |csi| %d)", csi_cfg.shift, p99);
+                }
             }
-            continue;                                     // 보정 중에는 출력 안 함
+            if (calibrating) continue;                    // 보정 중에는 출력 안 함
         }
         // 한 건을 묶음에 쌓고, BATCH건 차면 방금 CSI를 받은 직후 바로 전송 → 송신기 다음 패킷(10ms 뒤) 전에 끝남
         csi_rec_t *r = &batch[nb++];
-        r->seq = p.seq; r->lost = p.lost; r->ts = p.ts;
+        r->seq = p.seq; r->shift = p.shift; r->ts = p.ts;
         r->rssi = p.rssi; r->fwi = p.fwi;
         r->len = p.len > sizeof(r->csi) ? sizeof(r->csi) : p.len;
         memset(r->csi, 0, sizeof(r->csi));
