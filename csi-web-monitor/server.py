@@ -29,7 +29,7 @@ REC_SIZE = HDR.size + 256
 LLTF = np.r_[2:27, 38:64]       # 51개
 HTLTF = np.r_[65:93, 100:128]   # 56개
 SLOTS = np.r_[LLTF, HTLTF]      # 107개
-BLOCK_S, OVERLAP_S = 60, 15     # 움직임: 60초마다 처리. 호흡: 정지 구간이 2분 넘으면 1분씩 창으로 자름 (이웃 창은 15초 겹침)
+BLOCK_S, OVERLAP_S = 60, 15     # 원본 진폭: 60초마다 파일에 씀. 호흡: 정지 구간이 2분 넘으면 1분씩 창으로 자름 (이웃 창은 15초 겹침)
 SCENE_MIN_S = 5.0               # 이보다 짧은 정지 구간만 비움 (숨 한 번도 안 들어감). 1분보다 짧은 구간도 짧은 채로 살림
 LOW_HZ, HIGH_HZ = 0.1, 0.7       # 호흡 대역 (분당 6~42회)
 N_TOP = 10
@@ -204,8 +204,8 @@ def save_motion_plot(folder, bt, act, moving):
 
 
 class Measurement:
-    """측정 한 번: 패킷을 쌓고 1분마다 움직임 갈래 처리 + 진폭 이어 씀
-    → 종료 때 움직임 확정 → 정지 구간마다 호흡 → 결과 5개 저장 (amplitude.csv, waveform.csv, motion.csv, waveform.png, motion.png)"""
+    """측정 한 번: 패킷을 쌓고 1분마다 원본 진폭만 이어 씀
+    → 종료 때 측정 전체로 움직임 → 정지 구간마다 호흡 → 결과 5개 저장 (amplitude.csv, waveform.csv, motion.csv, waveform.png, motion.png)"""
 
     def __init__(self):
         self.folder = DATA / f"{datetime.now():%Y%m%d_%H%M%S}"
@@ -214,8 +214,7 @@ class Measurement:
         self.raw_buf = []   # 원본 진폭: amplitude.csv 에 쓸 때까지만 (최대 1분) 들고 있다가 비움
         self.prev, self.t = None, 0.0
         self.wall0 = None   # 첫 패킷을 받은 현재 시각 (epoch 초). 시각 = wall0 + 경과 초
-        self.act_b, self.act = [], []   # 움직임 갈래: 0.5초 칸 번호, 흔들린 크기 (묶음마다 새 칸만 덧붙임)
-        self.blocks = []   # 처리한 1분 묶음의 끝 시각 (화면 표시용)
+        self.blocks = []   # amplitude.csv 에 쓴 1분 묶음의 끝 시각 (화면 표시용)
         self.scenes = []   # 호흡: 정지 구간마다 (시각, 파형). 종료 때만 만듦
         self.amp_n = 0
         self.stop = Event()
@@ -234,22 +233,6 @@ class Measurement:
         self.shift_list.append(shift)
         self.raw_buf.append(amp)
         self.norm_list.append(normalize(amp))   # 마지막에 추가: len(norm_list) 까지는 시각·라벨·shift·원본·정규화가 다 채워져 있음
-
-    def process_until(self, end):
-        """1분마다: 최근 75초로 움직임 갈래만 계산해 쌓음 (호흡은 종료 때 정지 구간마다)"""
-        n = len(self.norm_list)
-        if not n or self.t_list[n - 1] < end:
-            return False
-        i0 = int(np.searchsorted(self.t_list[:n], end - BLOCK_S - OVERLAP_S))   # 최근 75초만 배열로 꺼냄
-        t = np.array(self.t_list[i0:n])
-        x = np.array(self.norm_list[i0:n])             # ① 받을 때 이미 정규화함
-        xm = motion_lowpass(t, x)                      # [움직임 갈래] 2Hz 위만 자름
-        b, idx, act = motion_activity(t, xm)
-        new = b > (self.act_b[-1] if self.act_b else -1)   # 앞 묶음과 겹친 칸은 이미 기록함
-        self.act_b += b[new].tolist()
-        self.act += act[new].tolist()
-        self.blocks.append(end)
-        return True
 
     def breathe(self, scenes):
         """[호흡 갈래] 정지 구간마다: 1분 창들로 나눠 창마다 필터·줄기 고르기 → 같은 구간의 창끼리 이어 붙임
@@ -284,7 +267,7 @@ class Measurement:
         del self.raw_buf[:k]
         self.amp_n += k
 
-    def write_waveform(self):
+    def write_waveform(self, end):
         """측정 폴더 waveform.csv + waveform.png: 정지 구간의 파형 + 그 시각의 키 라벨 (정답) + 구간 번호. 움직임 구간은 줄이 없음"""
         t_all = np.array(self.t_list)
         with open(self.folder / "waveform.csv", "w", newline="") as f:
@@ -294,7 +277,6 @@ class Measurement:
                 label = np.array(self.label_list)[np.searchsorted(t_all, ts).clip(max=len(t_all) - 1)]
                 for t, y, lab in zip(ts, ys, label):
                     w.writerow([self.clock(t), f"{y:.6g}", lab, i])
-        end = (self.act_b[-1] + 1) * MOVE_BIN_S
         tr, r = ref_wave(self.t_list, self.label_list)
         m = tr <= end
         y_sd = np.concatenate([y for _, y in self.scenes]).std()
@@ -316,24 +298,29 @@ class Measurement:
     def blocker(self):
         end = BLOCK_S
         while not self.stop.is_set():
-            if self.process_until(end):
-                end += BLOCK_S
+            n = len(self.norm_list)
+            if n and self.t_list[n - 1] >= end:
                 self.write_amplitude()
+                self.blocks.append(end)
+                end += BLOCK_S
             time.sleep(1)
-        # 종료: 진폭은 1분마다 쓴 것만 남고, 마지막 1분이 안 찬 진폭은 버림
 
     def finish(self):
-        """종료: 움직임 확정 (측정 전체 중앙값 기준) → 움직임을 자른 정지 구간마다 호흡 → 파일·그래프 저장"""
+        """종료: 측정 전체로 움직임 (전체 중앙값 기준) → 움직임을 자른 정지 구간마다 호흡 → 파일·그래프 저장"""
         self.stop.set()
         self.thread.join()
-        if not self.act:   # 1분 묶음이 하나도 처리되지 않음
+        if not self.blocks:   # 1분이 안 된 측정은 결과 없음
             return
-        bt, act = np.array(self.act_b) * MOVE_BIN_S, np.array(self.act)
+        self.write_amplitude()   # 마지막 1분이 안 찬 진폭까지
+        n = len(self.norm_list)
+        t = np.array(self.t_list[:n])
+        b, _, act = motion_activity(t, motion_lowpass(t, np.array(self.norm_list)))   # [움직임 갈래] ① 정규화 → 2Hz 위만 자름 → 0.5초 칸마다 흔들린 크기
+        bt = b * MOVE_BIN_S
         moving = movement(act, np.median(act))
         self.write_motion(bt, act, moving)
         self.breathe(still_scenes(bt, moving))
         if self.scenes:   # 5초 넘는 정지 구간이 하나도 없으면 waveform 파일 없음
-            self.write_waveform()
+            self.write_waveform(bt[-1] + MOVE_BIN_S)
 
 
 class Monitor:
