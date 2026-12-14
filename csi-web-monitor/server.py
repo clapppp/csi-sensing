@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt, welch
+from scipy.signal import butter, find_peaks, sosfiltfilt, welch
 
 WEB = Path(__file__).with_name("web")
 DATA = Path(__file__).with_name("data")   # 측정 폴더(날짜_시각/)를 여기 아래에 만듦
@@ -40,6 +40,7 @@ MOVE_BIN_S = 0.5                # 움직임 갈래 시간 칸: 0.5초 안에서 
 MOVE_K = 4.0                    # 흔들린 크기가 측정 전체 중앙값의 4배를 넘는 칸 = 움직임 (그 칸만 비움)
 #   (임시값. 2026-11-29: 10배·앞뒤 2배까지 자르던 것을 4배 하나로 합침. 호흡 상관 차이 0.03 이내. 팔·다리 측정 후 다시 맞출 예정)
 MOTION_PLOT_YMAX = 0.03         # motion.png 세로축 고정 (0~0.03, 2026-11-29 측정의 뒤척임 봉우리 0.025가 잘 보이는 눈금. 더 큰 움직임은 위로 잘림)
+RATE_S = 30                     # 호흡수 비교 단위: 정지 구간을 30초씩 나눠 정답(방향키)과 CSI 호흡수를 비교 (30초 안 되는 구간은 통째로)
 
 LIVE_S = 3            # 마지막 패킷이 이 안이면 "수신 중"
 FIGURES = ("waveform", "motion")   # 화면에 보여 줄 측정 폴더 그림 (waveform.png, motion.png)
@@ -154,6 +155,28 @@ def ref_wave(t_list, label_list):
     return tt, r / sd if sd > 0 else r
 
 
+def key_rate(on):
+    """정답 호흡수 (회/분): 들숨 키를 누르기 시작한 시각들의 간격 중앙값. 들숨이 3번은 있어야 함 (없으면 nan)"""
+    return 60 / np.median(np.diff(on)) if len(on) >= 3 else np.nan
+
+
+def csi_rate(t, y):
+    """CSI 호흡수 (회/분): 파형을 시간을 밀어 가며 자기 자신과 비교(자기상관) → 처음으로 뚜렷하게 다시 겹치는 시간 = 호흡 한 번
+    (WiFi-Sleep 과 같은 방식. 잔물결에 걸리지 않게 가장 높은 봉우리의 절반이 넘는 첫 봉우리를 씀)"""
+    fs = 50
+    g = np.arange(t[0], t[-1], 1 / fs)
+    v = np.interp(g, t, y)
+    v = v - v.mean()
+    n = len(v)
+    acf = np.correlate(v, v, "full")[n - 1:] / np.arange(n, 0, -1)
+    lo, hi = int(fs / HIGH_HZ), min(int(fs / LOW_HZ), int(n * 0.7))
+    peaks = find_peaks(acf[:hi + 1])[0]
+    peaks = peaks[(peaks >= lo) & (acf[peaks] > 0)]
+    if not len(peaks):
+        return np.nan
+    return 60 * fs / peaks[np.argmax(acf[peaks] >= 0.5 * acf[peaks].max())]
+
+
 def save_plot(folder, scenes, tr, r, end):
     """측정 폴더에 waveform.png: 정지 구간별 CSI 파형 (구간 사이는 비움, 연한 빨강) + 키 라벨 기준 파형. 가로축 경과 초"""
     import matplotlib
@@ -167,7 +190,7 @@ def save_plot(folder, scenes, tr, r, end):
         if b > a:
             ax.axvspan(a, b, color="#f6d5d5", label=None if i else "비움 (움직임·짧은 구간)")
     if r is not None:
-        ax.plot(tr, r, color="#e08a2c", lw=1, label="기준 파형 (키 라벨, 크기 맞춤)")
+        ax.plot(tr, r, color="#e08a2c", lw=1, label="정답 파형 (방향키, 크기 맞춤)")
     for i, (t, y) in enumerate(scenes):
         ax.plot(t, y, color="#087e69", lw=1.2, label=None if i else "CSI 복원 파형 (정지 구간)")
     ax.set_xlim(0, end)
@@ -205,7 +228,7 @@ def save_motion_plot(folder, bt, act, moving):
 
 class Measurement:
     """측정 한 번: 패킷을 쌓고 1분마다 원본 진폭만 이어 씀
-    → 종료 때 측정 전체로 움직임 → 정지 구간마다 호흡 → 결과 5개 저장 (amplitude.csv, waveform.csv, motion.csv, waveform.png, motion.png)"""
+    → 종료 때 측정 전체로 움직임 → 정지 구간마다 호흡 → 결과 6개 저장 (amplitude.csv, waveform.csv, motion.csv, rate.csv, waveform.png, motion.png)"""
 
     def __init__(self):
         self.folder = DATA / f"{datetime.now():%Y%m%d_%H%M%S}"
@@ -286,6 +309,20 @@ class Measurement:
         else:   # 라벨을 안 누른 측정
             save_plot(self.folder, self.scenes, tr[m], None, end)
 
+    def write_rate(self):
+        """측정 폴더 rate.csv: 정지 구간을 30초씩 나눠 정답(방향키) 호흡수 · CSI 호흡수 · 오차 (회/분). 구할 수 없는 칸은 비움"""
+        lab = np.array(self.label_list)
+        on = np.array(self.t_list)[np.flatnonzero((lab[1:] == "in") & (lab[:-1] != "in")) + 1]   # 들숨 키를 누르기 시작한 시각
+        with open(self.folder / "rate.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["start", "end", "key_bpm", "csi_bpm", "error"])
+            for ts, ys in self.scenes:
+                edges = np.linspace(ts[0], ts[-1], max(1, int((ts[-1] - ts[0]) // RATE_S)) + 1)
+                for a, b in zip(edges, edges[1:]):
+                    m = (ts >= a) & (ts <= b)
+                    key, csi = key_rate(on[(on >= a) & (on <= b)]), csi_rate(ts[m], ys[m])
+                    w.writerow([self.clock(a), self.clock(b), *["" if np.isnan(v) else f"{v:.2f}" for v in (key, csi, abs(key - csi))]])
+
     def write_motion(self, bt, act, moving):
         """측정 폴더 motion.csv + motion.png: 0.5초마다 흔들린 크기, 움직임 여부 0/1 (호흡에서 자른 구간)"""
         with open(self.folder / "motion.csv", "w", newline="") as f:
@@ -321,6 +358,20 @@ class Measurement:
         self.breathe(still_scenes(bt, moving))
         if self.scenes:   # 5초 넘는 정지 구간이 하나도 없으면 waveform 파일 없음
             self.write_waveform(bt[-1] + MOVE_BIN_S)
+            self.write_rate()
+
+
+def rate_summary(folder):
+    """rate.csv → 화면에 보여 줄 평균 {정답, CSI, 오차} (회/분). 정답이 있으면 둘 다 구한 구간끼리만 평균. 파일이 없으면 None"""
+    path = folder / "rate.csv"
+    if not path.exists():
+        return None
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    both = [r for r in rows if r["error"]]
+    mean = lambda rs, k: round(float(np.mean([float(r[k]) for r in rs])), 2) if rs else None
+    return {"key": mean(both, "key_bpm"), "csi": mean(both or [r for r in rows if r["csi_bpm"]], "csi_bpm"),
+            "error": mean(both, "error"), "compared": len(both), "total": len(rows)}
 
 
 class Monitor:
@@ -371,10 +422,10 @@ class Monitor:
             self.last = run
 
     def records(self):
-        """측정 폴더 목록, 최신 먼저. 그림마다 수정 시각 (없으면 None) → 화면이 바뀐 그림만 다시 받음"""
+        """측정 폴더 목록, 최신 먼저. 그림마다 수정 시각 (없으면 None) → 화면이 바뀐 그림만 다시 받음. rate: 호흡수 비교 요약"""
         folders = sorted((p for p in DATA.glob("*") if p.is_dir() and RUN_NAME.fullmatch(p.name)), reverse=True) if DATA.exists() else []
         mtime = lambda p: int(p.stat().st_mtime) if p.exists() else None
-        return [{"name": p.name, **{f: mtime(p / f"{f}.png") for f in FIGURES}} for p in folders]
+        return [{"name": p.name, **{f: mtime(p / f"{f}.png") for f in FIGURES}, "rate": rate_summary(p)} for p in folders]
 
     def state(self):
         live = self.last_packet is not None and time.monotonic() - self.last_packet < LIVE_S

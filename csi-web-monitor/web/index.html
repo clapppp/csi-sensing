@@ -63,8 +63,13 @@
         <div class="result-top">
           <div><h2 id="wave-title">측정 결과</h2><p><span id="result-name">—</span> <span aria-hidden="true">·</span> 종료하면 측정 폴더에 저장되는 그림</p></div>
         </div>
+        <dl class="metrics rates">
+          <div><dt>정답 호흡수 (방향키)</dt><dd id="rate-key">—</dd></div>
+          <div><dt>CSI 호흡수</dt><dd id="rate-csi">—</dd></div>
+          <div><dt id="rate-error-label">호흡수 오차</dt><dd id="rate-error">—</dd></div>
+        </dl>
         <div class="figures">
-          <figure><figcaption>호흡 파형 (waveform.png)</figcaption><img id="fig-waveform" alt="CSI 복원 호흡 파형과 키 라벨 기준 파형" hidden><p class="fig-empty" id="empty-waveform">그림 없음</p></figure>
+          <figure><figcaption>호흡 파형 (waveform.png)</figcaption><img id="fig-waveform" alt="CSI 복원 호흡 파형과 방향키 정답 파형" hidden><p class="fig-empty" id="empty-waveform">그림 없음</p></figure>
           <figure><figcaption>움직임 (motion.png)</figcaption><img id="fig-motion" alt="0.5초마다 흔들린 크기와 움직임 구간" hidden><p class="fig-empty" id="empty-motion">그림 없음</p></figure>
         </div>
         <dl class="metrics">

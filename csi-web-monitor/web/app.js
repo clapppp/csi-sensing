@@ -92,6 +92,9 @@ function showFigures() {
   // 고른 측정 폴더의 waveform.png, motion.png. 수정 시각을 주소에 붙여서 바뀐 그림만 다시 받음
   const rec = records.find((r) => r.name === get("records").value);
   copy("result-name", rec?.name || "—");
+  const rate = rec?.rate;   // 호흡수 비교 (rate.csv 평균)
+  for (const key of ["key", "csi", "error"]) copy(`rate-${key}`, rate?.[key] == null ? "—" : `${rate[key].toFixed(2)} 회/분`);
+  copy("rate-error-label", rate?.compared ? `호흡수 오차 (30초 단위 평균, ${rate.compared}/${rate.total}구간)` : "호흡수 오차");
   const measuring = state?.recording && rec?.name === state?.run?.name;
   for (const fig of FIGURES) {
     const img = get(`fig-${fig}`);

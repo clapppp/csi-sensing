@@ -120,3 +120,5 @@ progress::-moz-progress-bar { background: #22937d; }
 .folder { margin-top: 12px; grid-template-columns: 1fr; }
 .field { display: grid; gap: 6px; margin-top: 12px; font-size: 12px; color: var(--muted); }
 .field select { font: 650 13px ui-monospace, Consolas, monospace; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: #fff; color: var(--ink); }
+
+.rates { border-bottom: 1px solid #e6eeea; margin-bottom: 18px; }
